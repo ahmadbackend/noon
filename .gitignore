@@ -1,0 +1,8 @@
+**/*.txt
+**/*.json
+logs/
+__pycache__/
+*.log
+*.db
+**/*.html
+.env
