@@ -115,13 +115,6 @@ store through the `BaseCrawler` interface.
 
 ## Known caveats
 
-- **Oxylabs proxy**: as of this rewrite, the configured Oxylabs credentials
-  in `.env` return `407 Proxy Authentication Required` on every request —
-  this is an account/credentials issue with the third-party proxy, not the
-  crawler (confirmed by testing the proxy directly, outside this app, with
-  the same result). Without a proxy the crawler still works (verified live
-  against noon.com) but is more exposed to IP-based blocking; fix the
-  Oxylabs credentials before relying on it for a long unattended crawl.
 - **Camoufox inside Docker**: the `Dockerfile` installs a best-effort set of
   headless-Firefox system libraries for Camoufox (the Akamai-cookie
   harvester). If it fails to launch inside the `worker` container, the
