@@ -24,11 +24,14 @@ import argparse
 import json
 import logging
 import os
+import random
 import sys
+import time
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import OperationalError
 
 import config
 from db import engine, get_session, init_db
@@ -122,6 +125,36 @@ def parse_hit(hit: dict[str, Any]) -> dict[str, Any] | None:
         "promo": promo or None,
     }
     return {"product": product, "snapshot": snapshot, "is_ad": hit.get("is_ad")}
+
+
+# Postgres SQLSTATEs that mean "transient, just retry the transaction":
+#   40P01 = deadlock_detected, 40001 = serialization_failure
+_RETRY_SQLSTATES = {"40P01", "40001"}
+_TXN_RETRIES = 6
+
+
+def _is_transient(exc: OperationalError) -> bool:
+    return getattr(getattr(exc, "orig", None), "sqlstate", None) in _RETRY_SQLSTATES
+
+
+def _run_txn_with_retry(work):
+    """Run a DB unit-of-work, retrying on deadlock/serialization.
+
+    A deadlock under concurrent upserts is EXPECTED (Postgres aborts one
+    txn so it can retry) - it must not trip the supervisor's kill-all.
+    `work` must open its own session so each attempt is a fresh txn.
+    """
+    for attempt in range(1, _TXN_RETRIES + 1):
+        try:
+            return work()
+        except OperationalError as exc:
+            if not _is_transient(exc) or attempt == _TXN_RETRIES:
+                raise
+            backoff = min(0.1 * 2 ** attempt, 4.0) + random.uniform(0, 0.4)
+            log.warning("DB contention (%s) attempt %d/%d - retry in %.2fs",
+                        getattr(exc.orig, "sqlstate", "?"),
+                        attempt, _TXN_RETRIES, backoff)
+            time.sleep(backoff)
 
 
 def _snapshot_sig(s: dict[str, Any]) -> str:
@@ -222,23 +255,30 @@ def _scrape_page(client: CatalogClient, cat_id: int, code: str,
     """
     data = client.get_catalog(code, page)
     hits = data.get("hits") or []
-    last_sku = None
-    n_hist = 0
-    with get_session() as s:
-        for hit in hits:
-            parsed = parse_hit(hit)
-            if not parsed:
-                continue
-            pid = _upsert_product(s, parsed["product"])
-            _link_category(s, pid, cat_id, parsed["is_ad"])
-            if _maybe_history(s, pid, parsed["snapshot"]):
-                n_hist += 1
-            last_sku = parsed["product"]["sku_config"]
-        cat = s.get(Category, cat_id)
-        cat.last_scraped_page = page
-        if last_sku:
-            cat.last_scraped_product = last_sku
-        s.commit()
+    # Parse once; sort by sku_config so EVERY worker takes the products
+    # unique-index locks in the same global order -> no lock-ordering
+    # deadlock cycle between workers sharing products across categories.
+    parsed = [p for p in (parse_hit(h) for h in hits) if p]
+    parsed.sort(key=lambda p: p["product"]["sku_config"])
+
+    def _work() -> int:
+        n_hist = 0
+        last_sku = None
+        with get_session() as s:
+            for item in parsed:
+                pid = _upsert_product(s, item["product"])
+                _link_category(s, pid, cat_id, item["is_ad"])
+                if _maybe_history(s, pid, item["snapshot"]):
+                    n_hist += 1
+                last_sku = item["product"]["sku_config"]
+            cat = s.get(Category, cat_id)
+            cat.last_scraped_page = page
+            if last_sku:
+                cat.last_scraped_product = last_sku
+            s.commit()
+        return n_hist
+
+    n_hist = _run_txn_with_retry(_work)
     log.info("[%s] page %d/%d: %d hits, %d history rows",
              code, page, pages, len(hits), n_hist)
     return len(hits)

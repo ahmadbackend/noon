@@ -4,5 +4,8 @@ logs/
 __pycache__/
 *.log
 *.db
+*.sqlite3
 **/*.html
 .env
+staticfiles/
+*.pyc

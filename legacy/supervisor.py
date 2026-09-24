@@ -64,10 +64,16 @@ def prime_cookies() -> bool:
     return True
 
 
-def enqueue(limit: int | None, rescrape: bool) -> list:
+def enqueue(phase: str, limit: int | None, rescrape: bool) -> list:
+    if phase == "pdp":
+        from enrich_products import eligible_pdp_categories
+        from tasks import enrich_category
+        cats = eligible_pdp_categories(limit)
+        log.info("enqueuing %d PDP-enrich category tasks", len(cats))
+        return [enrich_category.delay(cid) for cid, _ in cats]
     from tasks import scrape_category
     cats = eligible_category_ids(rescrape, limit)
-    log.info("enqueuing %d category tasks", len(cats))
+    log.info("enqueuing %d listing-scrape category tasks", len(cats))
     return [scrape_category.delay(cat_id) for cat_id, *_ in cats]
 
 
@@ -135,7 +141,9 @@ def _report_fatal(reason: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
-def run(workers: int, limit: int | None, rescrape: bool, prime: bool) -> int:
+def run(phase: str, workers: int, limit: int | None,
+        rescrape: bool, prime: bool) -> int:
+    log.info("phase = %s", phase)
     shared_state.clear_fatal()
     try:
         shared_state.r().ping()
@@ -147,7 +155,7 @@ def run(workers: int, limit: int | None, rescrape: bool, prime: bool) -> int:
     if prime and not prime_cookies():
         return 2
 
-    results = enqueue(limit, rescrape)
+    results = enqueue(phase, limit, rescrape)
     if not results:
         log.info("nothing to do - no eligible categories")
         return 0
@@ -200,16 +208,21 @@ def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description="noon parallel product supervisor")
     sub = p.add_subparsers(dest="cmd", required=True)
     rp = sub.add_parser("run")
+    rp.add_argument("--phase", choices=["products", "pdp"],
+                    default="products",
+                    help="products = listing scrape; pdp = variant/detail "
+                         "enrichment")
     rp.add_argument("--workers", type=int, default=config.WORKER_COUNT)
     rp.add_argument("--limit", type=int, default=None,
                     help="cap number of categories (testing)")
     rp.add_argument("--rescrape", action="store_true",
-                    help="re-page categories from page 1")
+                    help="re-page categories from page 1 (products phase)")
     rp.add_argument("--no-prime", action="store_true",
                     help="skip Camoufox priming (cookies already in Redis)")
     args = p.parse_args(argv)
     if args.cmd == "run":
-        return run(args.workers, args.limit, args.rescrape, not args.no_prime)
+        return run(args.phase, args.workers, args.limit,
+                   args.rescrape, not args.no_prime)
     return 0
 
 

@@ -10,6 +10,14 @@ from urllib.parse import quote
 import os
 import uuid
 
+# Load .env (next to this file) into os.environ BEFORE any os.getenv() below.
+# Python/os.getenv never auto-reads .env - it must be loaded explicitly.
+# override=False => real shell env vars ($env:..) still win over .env.
+from dotenv import load_dotenv
+
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"),
+            override=False)
+
 # --------------------------------------------------------------------------- #
 # Database
 # --------------------------------------------------------------------------- #
@@ -67,10 +75,20 @@ def _build_proxy_url(sessid: str) -> str:
     user = _build_proxy_user(sessid)
     return f"http://{quote(user, safe='-')}:{quote(OXY_PASS, safe='-')}@{OXY_HOST}"
 
-proxies = {
-    "http": _build_proxy_url(VISITOR_ID),
-    "https": _build_proxy_url(VISITOR_ID),
-}
+
+# Only build the proxy if all three creds are present; otherwise run direct
+# (no proxy) instead of crashing at import. Set OXY_HOST/OXY_USER/OXY_PASS
+# in the environment to enable the Oxylabs proxy.
+if OXY_HOST and OXY_USER and OXY_PASS:
+    proxies = {
+        "http": _build_proxy_url(VISITOR_ID),
+        "https": _build_proxy_url(VISITOR_ID),
+    }
+else:
+    proxies = None
+    import sys as _sys
+    print("WARNING: OXY_HOST/OXY_USER/OXY_PASS not set - running WITHOUT a "
+          "proxy (higher ban risk).", file=_sys.stderr)
 # Optional: paste a fresh `cookie:` header value here (or set NOON_COOKIE) if
 # the warm-up ever stops being enough and you get blocked.
 MANUAL_COOKIE: str = os.environ.get("NOON_COOKIE", "")

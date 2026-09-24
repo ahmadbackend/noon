@@ -1,140 +1,138 @@
-# noon.com Egypt — category discovery
+# pricepulse — price-monitoring demo platform
 
-Collects **every** category from noon.com Egypt (locale `ar-eg`) into PostgreSQL
-using `curl_cffi`, so the later product-scraping phase never misses a branch.
+A Django admin-driven price-monitoring product built on top of a working
+noon.com Egypt scraper. Everything is operated from the Django admin (single
+admin role): launch/schedule crawls, mark categories to monitor, and get an
+email when a watched product's price drops.
 
-## How it solves the nesting/branching problem
+Crawling is **plug-and-play**: noon.com is the first implementation, but a
+new site is added as its own `crawlers/<slug>/` package implementing one
+interface — no changes to the core admin, models, or job orchestration.
 
-Every catalog response embeds `facets[code="category"].data` — the **full
-nested category tree of every root department** the requested category belongs
-to (siblings included). So one call to *any* category under a department yields
-that whole department's tree. Discovery is a breadth-first crawl that keeps
-harvesting these trees until no `pending` rows remain. De-dup is by `code`.
-
-`count` inside the facet tree is unreliable (0 when scoped), so
-`total_products` / `total_pages` come from each category's **own** response
-(`nbHits` / `nbPages`). Note: noon caps `nbPages` at **10** regardless of
-`nbHits` — accurate product harvesting must happen at **leaf** categories.
-
-## Setup
+## Quickstart (Docker Compose)
 
 ```bash
-pip install -r requirements.txt
-# point at your Postgres (default: postgresql+psycopg://postgres:postgres@localhost:5432/noon)
-set NOON_DB_URL=postgresql+psycopg://user:pass@host:5432/noon   # Windows
+docker compose up -d --build
+docker compose exec web python manage.py migrate
+docker compose exec web python manage.py createsuperuser
 ```
 
-## Commands
+Open http://localhost:8000/admin/.
+
+This brings up Postgres, Redis, the Django app, a Celery worker, and Celery
+beat (for scheduled crawls). See `.env` for every knob (DB, Redis, SMTP,
+Oxylabs proxy, Camoufox).
+
+### One-off: bring in the data already collected by the original scraper
+
+If you have data in the legacy `noon` Postgres database (the standalone
+pipeline this was built from — see `legacy/README.md`), copy it into the new
+schema once:
 
 ```bash
-python discover_categories.py init           # create tables
-python discover_categories.py from-samples   # offline bootstrap from the captured JSON
-python discover_categories.py seed-home      # add alias seeds from the home bundle file
-python discover_categories.py crawl          # live BFS crawl (resumable)
-python discover_categories.py crawl --max-requests 50   # safe trial run
-python discover_categories.py stats
-python discover_categories.py reset-errors   # requeue failed rows
+python manage.py migrate_legacy_data
 ```
 
-`crawl` is **resumable**: it processes rows where `status='pending'` and stops
-when none remain, so you can Ctrl-C and re-run anytime.
+Run this **locally** (not via `docker compose exec`), pointed at
+`LEGACY_DATABASE_URL` in `.env` (defaults to `localhost:5432/noon`) — that's
+where the original scraper's data already lives. It copies categories,
+products, category links, price history, and child products, preserving row
+counts exactly (verified: 2,255 / 106,082 / 122,201 / 108,506 / 0 on this
+project's data).
 
-## Schema (`categories` table)
+## Using the admin
 
-| column | meaning |
-|---|---|
-| `code` | slug/path used in the API URL (unique key) |
-| `id_category` / `id_category_parent` | noon's stable tree ids |
-| `name` | Arabic category name |
-| `url` / `api_url` / `canonical_url` | website URL / catalog API URL / canonical |
-| `depth` / `is_leaf` | position in the category tree |
-| `total_products` / `total_pages` | `nbHits` / `nbPages` from the category's own response |
-| `last_scraped_page` / `last_scraped_product` | reserved for the product phase |
-| `status` | `pending` → `fetched` → (`error`) |
+Everything below is a normal Django admin workflow — no separate frontend.
 
-## Cookies / bot wall (Camoufox)
+- **Launch a full crawl**: Catalog → Stores → select `noon` → action
+  *"Launch full crawl"*. This chains discover → scrape listings → enrich
+  product details (PDP) as three `CrawlJob`s; each phase only starts once the
+  previous one has actually finished. This is a real, long-running crawl —
+  expect it to take a while across ~2,000+ categories.
+- **Launch a smaller/targeted crawl**: Jobs → Crawl jobs → *Add*. Pick a
+  store, phase (discover / scrape listings / enrich details), and scope
+  (all eligible / monitored only / hand-picked categories). Saving the job
+  dispatches it to Celery immediately; the change page's inline table shows
+  per-category progress as it runs.
+- **Mark categories to monitor**: Catalog → Categories → select rows →
+  action *"Mark selected categories as monitored"* (or tick the checkbox
+  inline and save). A scheduled `scope=monitored` crawl only re-checks these.
+- **Price-drop alerts**: Alerts → Price alerts → *Add* (pick a product,
+  percent-or-absolute threshold, notify email) — or select products under
+  Catalog → Products → action *"Create a price alert"* for a quick 5%-drop
+  default you can then edit. An email fires the first time a product's price
+  drops by at least the threshold versus its last-known ("baseline") price;
+  the baseline resets after each trigger so it doesn't re-fire on every
+  snapshot at the same lower price.
+- **Schedule a recurring crawl**: Periodic Tasks (django-celery-beat, listed
+  in the admin) → *Add*. Task = `jobs.launch_crawl_job`, Keyword Arguments
+  (JSON) = e.g. `{"store_slug": "noon", "phase": "listing", "scope":
+  "monitored"}`, and a crontab/interval schedule. A `scope=monitored` job
+  defaults to re-scraping every page each run (so it actually catches price
+  changes); `scope=full`/`selected` default to skipping categories already
+  fully paged (bulk one-time collection behavior) unless you also pass
+  `"rescrape": true`.
 
-noon sits behind Akamai Bot Manager. The client uses **Camoufox** (hardened
-Firefox) to clear the JS challenge, then injects the harvested cookies + exact
-user-agent into the `curl_cffi` session:
+## Email (SMTP)
 
-* **at start of every run** (first `warmup()`),
-* **whenever blocked** (`403/429/503` or a non-JSON body), and
-* **periodically** every `COOKIE_REFRESH_EVERY` requests (default 250; the
-  guest token TTL is ~5 min).
+Alerts use Django's `send_mail`. Leave `EMAIL_HOST` blank in `.env` to use
+the console backend (alerts print to the `worker` container's log) — useful
+for demoing before you have real SMTP creds. Fill in `EMAIL_HOST` /
+`EMAIL_PORT` / `EMAIL_HOST_USER` / `EMAIL_HOST_PASSWORD` /
+`EMAIL_USE_TLS` / `DEFAULT_FROM_EMAIL` for real delivery (a Gmail address +
+an "app password" works, as does Mailtrap/SendGrid/etc.).
 
-If Camoufox is unavailable it falls back to a plain `curl_cffi` homepage GET,
-and you can still paste a fresh `cookie:` into `NOON_COOKIE`.
+## Adding a second site (plug-and-play crawlers)
 
-One-time Camoufox setup (already done in this environment):
+1. Create `crawlers/<slug>/` as a Django app implementing `crawlers.base.BaseCrawler`
+   (`seed_categories`, `discover_category`, `fetch_category_page`,
+   `fetch_product_detail` — see `crawlers/noon/crawler.py` for the reference
+   implementation).
+2. Register it: in the new app's `AppConfig.ready()`, call
+   `crawlers.registry.register_crawler(YourCrawler)`.
+3. Add `"crawlers.<slug>"` to `INSTALLED_APPS`.
+4. Create a `catalog.Store` row with `crawler_slug="<slug>"` from the admin.
 
-```bash
-pip install "camoufox[geoip]"
-python -m camoufox fetch        # downloads the browser binary
-set NOON_CAMOUFOX_HEADFUL=1     # optional: watch the browser while debugging
-```
+Nothing else changes — `jobs/tasks.py` and the admin only ever talk to a
+store through the `BaseCrawler` interface.
 
-## Product scraping
+## Architecture notes
 
-```bash
-python scrape_products.py init                       # create product tables
-python scrape_products.py scrape --max-requests 20   # safe trial
-python scrape_products.py scrape                      # full run (resumable)
-python scrape_products.py stats
-```
+- **catalog/** — generic domain models (Store, Category, Product,
+  PriceSnapshot, ChildProduct). Site-specific richness lives in JSONB
+  catch-all fields, not new columns.
+- **jobs/** — `CrawlJob`/`CrawlJobCategory` orchestration. Each phase is one
+  Celery task that walks its eligible categories **sequentially**, catching
+  per-category errors so one bad category doesn't abort the whole job (this
+  replaces the original standalone pipeline's "any failure kills every
+  worker" supervisor model).
+- **alerts/** — `PriceAlert` + the email-on-drop evaluation, invoked right
+  after a changed price snapshot is persisted.
+- **crawlers/** — the plug-and-play contract + the noon.com implementation
+  (ported from the original scraper's `noon_client.py`/`cookie_provider.py`/
+  parsing code, now namespaced by store slug instead of hardcoded to noon so
+  a second site's crawl doesn't share cookies/rate-limits with the first).
 
-Only categories with `0 < total_products <= 500` are scraped (override with
-`NOON_MAX_PRODUCTS`) — noon caps the catalog API at 10 pages (~500 products),
-so larger categories can't be fully covered from the listing and are skipped
-(their smaller leaf children cover the same products). Progress is saved per
-page in `categories.last_scraped_page` / `last_scraped_product`, so the run is
-fully resumable; `--rescrape` re-pages from page 1.
+## Known caveats
 
-### Product tables
+- **Oxylabs proxy**: as of this rewrite, the configured Oxylabs credentials
+  in `.env` return `407 Proxy Authentication Required` on every request —
+  this is an account/credentials issue with the third-party proxy, not the
+  crawler (confirmed by testing the proxy directly, outside this app, with
+  the same result). Without a proxy the crawler still works (verified live
+  against noon.com) but is more exposed to IP-based blocking; fix the
+  Oxylabs credentials before relying on it for a long unattended crawl.
+- **Camoufox inside Docker**: the `Dockerfile` installs a best-effort set of
+  headless-Firefox system libraries for Camoufox (the Akamai-cookie
+  harvester). If it fails to launch inside the `worker` container, the
+  crawler automatically falls back to a plain HTTP warm-up (higher ban
+  risk) rather than failing outright — check the worker logs if crawls start
+  getting blocked.
 
-| table | purpose |
-|---|---|
-| `products` | one row per `sku_config`; name, brand, price-independent fields, `specifications` (plp specs), `image_urls`, rating. `description`/`dimensions`/`pdp_scraped_at` reserved for the PDP pass |
-| `product_categories` | many-to-many `products` ↔ `categories` (a product can appear in several categories) |
-| `product_history` | price/sale/promo snapshot, appended **only when something changed** vs the last snapshot |
-| `child_products` | per-variant rows (size/colour) — table exists now, populated by the later PDP pass |
+## Legacy pipeline
 
-`description`, `dimensions`, and `child_products` are **not** in the catalog
-listing — they come from the Product Detail Page API in a later pass (capture
-a PDP request as `pdp_request.txt` / `pdp_response.json` to wire it).
-
-## Production: parallel scraping (Celery)
-
-```bash
-python supervisor.py run --workers 4              # full parallel run
-python supervisor.py run --workers 2 --limit 5    # small trial
-python supervisor.py run --workers 4 --no-prime   # cookies already in Redis
-```
-
-`supervisor.py` is the only entry point you run — it owns the three rules:
-
-1. **Kill-all on any failure.** Every task error is caught by a Celery
-   `task_failure` signal that writes the full traceback to Redis
-   (`noon:fatal`). The supervisor polls it (and each worker process); on the
-   first failure — or any worker dying unexpectedly — it logs the traceback +
-   the crashing worker's last log lines and **hard-kills every worker**
-   (Windows `taskkill /F /T`, POSIX `SIGKILL` on the process group), exiting
-   non-zero. Tasks do **not** retry (fail-fast by design).
-2. **One-time Camoufox.** The supervisor primes cookies **once** into the
-   shared Redis store before any worker starts. Workers never launch a
-   browser; they all read the same cookie bundle. A forced refresh (block /
-   ~5-min token expiry) is single-flighted behind a Redis lock, so at most one
-   Camoufox ever runs.
-3. **Global rate limit.** A Redis token bucket caps the *combined* request
-   rate of all workers at `NOON_MAX_RPS` (default 3/s). Repeated `403/429/503`
-   trips `pause_all`, idling every worker for `NOON_BAN_COOLDOWN` seconds.
-
-Task granularity: **one task per category** (pages 1..N internally, resumable
-via `last_scraped_page`). Each worker runs `--pool=solo`, so real concurrency
-= `--workers` processes (Windows-safe). Logs: `logs/supervisor.log`,
-`logs/worker{i}.log`.
-
-Requires the `celery` and `redis` Python packages in the run environment and a
-reachable Redis at `NOON_REDIS_URL` (broker/backend/cookies/lock/limiter all
-use it). Key env knobs: `NOON_WORKERS`, `NOON_MAX_RPS`, `NOON_COOKIE_TTL`,
-`NOON_BAN_COOLDOWN`, `NOON_REDIS_URL`.
+The original standalone scraper (SQLAlchemy + a custom Celery supervisor
+with a hard kill-switch, run via `python discover_categories.py` /
+`scrape_products.py` / `supervisor.py`) is archived, unmodified, under
+`legacy/` — see `legacy/README.md`. It's kept only as a frozen reference; the
+crawling logic it contains has been ported into `crawlers/noon/`.

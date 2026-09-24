@@ -75,6 +75,11 @@ class Category(Base):
     # Product-scraping progress (filled by the later product phase).
     last_scraped_page: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_scraped_product: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # PDP enrichment phase: True once every product in this category has been
+    # PDP-enriched. Per-product resume is via products.pdp_scraped_at.
+    pdp_done: Mapped[bool] = mapped_column(
+        Boolean, default=False, index=True, nullable=False
+    )
 
     # Bookkeeping
     status: Mapped[str] = mapped_column(
@@ -127,9 +132,13 @@ class Product(Base):
     rating_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     rating_best: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
-    # PDP-only, filled later:
+    # PDP enrichment (from the product page RSC payload):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     dimensions: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # Full PDP specifications list [{code,name,value,value_code}, ...].
+    pdp_specifications: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # Colour/option group -> sibling sku_config products (each its own PDP).
+    variant_group: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     pdp_scraped_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

@@ -56,3 +56,20 @@ def scrape_category(self, category_id: int) -> dict:
              category_id, code, done_page)
     return scrape_category_pages(
         _client(), category_id, code, total_pages, done_page)
+
+
+@app.task(name="noon.enrich_category", bind=True, max_retries=0)
+def enrich_category(self, category_id: int) -> dict:
+    """PDP-enrich every product in one category. Resumable; any genuine
+    failure propagates -> task_failure -> supervisor kill-all."""
+    from enrich_products import enrich_category as _enrich
+
+    with get_session() as s:
+        cat = s.get(Category, category_id)
+        if cat is None:
+            return {"category_id": category_id, "skipped": "not found"}
+        code = cat.code
+        if cat.pdp_done:
+            return {"category_id": category_id, "code": code,
+                    "skipped": "already pdp_done"}
+    return _enrich(_client(), category_id, code)
